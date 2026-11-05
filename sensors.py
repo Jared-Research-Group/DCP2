@@ -12,6 +12,8 @@ import tqdm
 from PIL import Image
 import skimage
 import scipy
+import json
+import sympy as sp
 
 import helper_functions
 
@@ -41,6 +43,7 @@ class BaseSensor:
         self.shape            = tuple() # shape of a single sample. e.g. 64x64 image = (,64,64); 1D timeseries = tuple(); 2D timeseries = (2,) 
         self.dtype            = np.float64
         self.columns          = tuple()
+        self.flag_video       = False
 
         self.group            = None
         self.time_chunk       = None
@@ -55,6 +58,7 @@ class BaseSensor:
         self.weld_detection_columns        = tuple()
         self.weld_detection_start_peak_idx = 0
         self.weld_detection_threshold_multiplier = 1
+        self.weld_detection_start_idle_time = 0
 
     def _link_data(self):
         # if the input path is a zarr group, then extract information from the sensor's subgroup, if available
@@ -129,7 +133,7 @@ class BaseSensor:
     def get_df(self):
 
         if self.df is None:
-            self.df = helper_functions.zarr_to_df(self.group)
+            self.df = helper_functions.zarr_to_df(self.group, self.flag_video)
 
         return self.df
 
@@ -159,9 +163,11 @@ class BaseSensor:
 
     def detect_welding(self, flag_plot = False, flag_sparse_plot = True):
 
+        # default to using all data columns to detect weld start/stops if no particular column is defined
         if self.weld_detection_columns == tuple():
             self.weld_detection_columns = self.columns
 
+        # don't redo the work if it's been done already
         if not 'flag_welding' in [arr[0] for arr in self.group.arrays()]:
 
             self.get_df()
@@ -182,6 +188,8 @@ class BaseSensor:
 
             weld_start_idx = np.partition(peaks.ravel(), 1)[self.weld_detection_start_peak_idx]
             weld_stop_idx  = len(df) - 1 if peaks.max() >= len(time) else peaks.max()
+
+            weld_start_idx -= int(self.acquisition_rate * self.weld_detection_start_idle_time)
 
             flag_welding = [int(idx >= weld_start_idx and idx <= weld_stop_idx) for idx in range(len(time))]
             self.df['flag_welding'] = flag_welding
@@ -323,6 +331,7 @@ class RSI(BaseSensor):
         self.columns = ('JSON',)
 
         self.weld_detection_columns = ('RSol_X', 'RSol_Y')
+        self.weld_detection_start_idle_time = .2
 
     def _convert_data(self):
 
@@ -402,7 +411,12 @@ class FLIR(BaseSensor):
         self.name = 'FLIR'
         self.acquisition_rate = 30
         self.shape = (348, 464)
-        self.columns = ('FLIR')
+        self.columns = ('FLIR',)
+        self.flag_video = True
+
+        self.plot_sparsity = 1e2
+
+        self.weld_detection_columns = ('pixel_sum',)
 
     def _convert_data(self):
 
@@ -419,19 +433,69 @@ class FLIR(BaseSensor):
         data = np.array([frame['frame'] for frame in frames])
         self.data.append(data)
 
+        with open(self.path / 'FLIR_Variables.json', 'r') as f:
+
+            metadata = json.load(f)
+
+            self.group.attrs['environment_values'] = metadata
+
     def display_data(self, flag_sparse_plot = True):
 
         data_length = len(self.time[:])
 
         # get sparse sampling of data indices for sparse plotting of data if required
-        if data_length > 3e2 and flag_sparse_plot:
-            idx = np.arange(3e2, dtype = int) * int(data_length / 3e2)
+        if data_length > self.plot_sparsity and flag_sparse_plot:
+            idx = np.arange(0, data_length, data_length // self.plot_sparsity, dtype = int)
         else:
             idx = np.arange(data_length, dtype = int)
 
-        fig = px.imshow(self.data[:][idx], animation_frame=0)#, labels=self.time[:])
+        fig = px.imshow(self.data[:][idx], animation_frame=0, title = 'Intensity')#, labels=self.time[:])
         fig.show()
 
+        if 'temperature' in [arr[0] for arr in self.group.arrays()]:
+            fig = px.imshow(self.group['temperature'][:][idx], animation_frame = 0, title = 'Temperature')
+            fig.show()
+
+    def detect_welding(self, flag_plot=False, flag_sparse_plot=True):
+
+        if not 'pixel_sum' in [arr[0] for arr in self.group.arrays()]:
+            self.group.create_array(name = 'pixel_sum', 
+                            shape = (self.data.shape[0],),
+                            chunks = self.time_chunk, 
+                            dtype = int)
+
+            self.group['pixel_sum'] = np.sum(self.data[:], axis = (1, 2))
+
+        return super().detect_welding(flag_plot, flag_sparse_plot)
+
+    def temp_conversion(self):
+
+        if not 'temperature' in [arr[0] for arr in self.group.arrays()]:
+
+            temps = self.group.create_array(name = 'temperature', 
+                                            shape = (0,) + self.shape, 
+                                            chunks = self.data_chunk, 
+                                            dtype = float)
+
+            gain = self.group.attrs['environment_values']['J1']
+
+            if   gain == 7.436957359313965:
+                gainMode = 'lowGain'
+            elif gain == 57.55026626586914:
+                gainMode = 'highGain'
+
+            if gainMode == 'lowGain':
+                with open(Path(r'FLIR_fits/High/high.sp'), 'r') as f:
+                    fit = sp.sympify(f.read())
+
+            elif gainMode == 'highGain':
+                with open(Path(r'FLIR_fits/low/Low.sp'), 'r') as f:
+                    fit = sp.sympify(f.read())
+
+            x = sp.symbols('FLIR_Intensity')
+            model = sp.lambdify(x, fit, modules='numpy')
+
+            temps.append(model(self.data[:]) - 273.15)
 
 class Xiris(BaseSensor):
 
@@ -444,6 +508,7 @@ class Xiris(BaseSensor):
         self.acquisition_rate = 50
         self.shape = (512, 640)
         self.columns = ('Xiris')
+        self.flag_video = True
 
     def _build_arrays(self):
 
@@ -451,8 +516,8 @@ class Xiris(BaseSensor):
 
         self.meta = self.group.create_array(name = 'meta',
                                             shape = (0,),
-                                                     chunks = self.time_chunk,
-                                                     dtype = 'U180')
+                                            chunks = self.time_chunk,
+                                            dtype = 'U180')
 
     @staticmethod
     def convertFrame(f):

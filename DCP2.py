@@ -42,12 +42,13 @@ if __name__ == '__main__':
     if not dir.name.endswith('.zarr'):
         backcompatiblity_constructor(dir)
 
-        dir = Path(str(dir) + '.zarr')
+        dir = dir / (dir.name + '.zarr')
 
     root = zarr.open_group(dir)
 
     if not 'derived' in root:
         root.create_group('derived')
+
 
     lem = sensors.LEMBox(dir)
     lem.detect_welding(flag_plot = True)
@@ -55,5 +56,9 @@ if __name__ == '__main__':
     rsi = sensors.RSI(dir)
     rsi.detect_welding(flag_plot = True)
 
-    mic = sensors.Microphone(dir)
-    mic.detect_welding(flag_plot = True)
+    #mic = sensors.Microphone(dir)
+    #mic.detect_welding(flag_plot = True)
+
+    flir = sensors.FLIR(dir)
+    flir.detect_welding(flag_plot = True)
+    flir.temp_conversion()

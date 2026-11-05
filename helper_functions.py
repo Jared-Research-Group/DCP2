@@ -317,3 +317,53 @@ def get_FLIR_model(d_in):
         model = sp.lambdify(x, low_fit, modules='numpy')
 
     return model
+
+def zarr_to_df(zarr_group: zarr.Group, flag_video = False):
+
+    data = []
+    names = []
+    for name, arr in zarr_group.arrays():
+
+        if name == 'data':
+
+            if not flag_video:
+                names += zarr_group.attrs['columns']
+            else:
+                video_name = zarr_group.attrs['columns'][0]
+        else:
+            names.append(name)
+
+        if len(arr.shape) != 1:
+
+            if not flag_video:
+                data += [a for a in arr[:].T]
+            else:
+                video_data = [np.array(a) for a in arr[:]]
+        else:
+            data.append(arr[:])
+
+    df = pd.DataFrame(data = np.asarray(data).T, columns = names)
+
+    if flag_video:
+        df[video_name] = video_data
+
+    return df
+
+def zarr_create_group(parent, name, time_chunk = None, data_chunk = None, dtype = float):
+
+    if time_chunk is None: time_chunk = (math.ceil(10 ** 6 / 8),)
+    if data_chunk is None: data_chunk = time_chunk
+
+    group = parent.create_group(name)
+
+    group.create_array(name = 'time', 
+                       shape = (0,), 
+                       chunks = time_chunk, 
+                       dtype = np.uint64)
+    
+    group.create_array(name = 'data', 
+                       shape = (0,),
+                       chunks = data_chunk, 
+                       dtype = dtype)
+
+    return group
